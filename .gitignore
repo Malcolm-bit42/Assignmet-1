@@ -9,3 +9,6 @@ venv/
 *.log
 data/
 EOF
+.txt
+.png
+logs/
