@@ -1,234 +1,215 @@
-import json
-import regex as re
-from collections import Counter, defaultdict
+import contextlib
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple
+from dataclasses import asdict
+import torch
+import math
+import torch.nn.functional as F
+from config import TransformerConfig, TrainingConfig
+from model import TransformerLM, KVCache
+from dataset import MemmapDataset, Prefetcher
+from utils import set_seed, JSONLLogger
+import random
+import numpy as np
 
+def get_autocast_context(device_type, use_bf16=True):
+    if device_type == "cuda" and torch.cuda.is_available() and use_bf16:
+        return torch.autocast(device_type="cuda", dtype=torch.bfloat16)
+    else:
+        return contextlib.nullcontext()
 
-PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+
-(?!\S)|\s+"""
-
-pretoken_re = re.compile(PAT)
-
-def pretokenize(text):
-    return re.findall(pretoken_re, text)
-
-def count_pretokens(text, special_tokens = ("<|endoftext|>",)):
-    counts = Counter()
-    split_pattern = "|".join(re.escape(s) for s in special_tokens)
-    for document in re.split(split_pattern, text):
-        counts.update(pretokenize(document))
-    return counts
-
-def count_pairs(words_freqs):
-    pair_counts = Counter()
-    for symbols, freq in words_freqs.items():
-        for pair in enumerate(zip(symbols, symbols[1:])):
-            pair_counts[pair] += freq
-    return pair_counts
-
-def merge_word(symbols, pair):
-    merged =[]
-    i = 0
-    while i < len(symbols):
-        if i < len(symbols) - 1 and (symbols[i], symbols[i+1])==pair:
-            merged.append(symbols[i] + symbols[i+1])
-        else:
-            merged.append(symbols[i])
-            i +=1
-    return tuple(merged)
-
-def str_to_byte(word):
-    encoded = word.encode("utf-8")
-    return tuple(bytes([c]) for c in encoded)
-
-def train_bpe(input_path, vocab_size, special_tokens):
-    vocab = {i: bytes([i]) for i in range(256)} | {256 + i: tok.encode("utf-8") for i, tok in enumerate(special_tokens)}
-    next_id = 256 + len(special_tokens)
-    num_merges  = vocab_size - len(vocab)
-
-    pretoken_counts = count_pretokens(input_path)
-
-    word_freqs = {}
-    for pretoken, freq in pretoken_counts.items():
-        symbols = str_to_byte(pretoken)
-        word_freqs[pretoken] = [symbols, freq]
-
-
-    total_bytes = sum(len(symbols) * freq for symbols, freq in word_freqs.values())
-    total_tokens = total_bytes
-
-    pair_counts = defaultdict(int)
-    pair_to_pretokens =  defaultdict(set)
-    for pretoken, (symbols, freq) in word_freqs.items():
-        for pair in zip(symbols, symbols[1:]):
-            pair_counts[pair] += freq
-            pair_to_pretokens[pair].add(pretoken)
-    merges = []
-
-    for step in range(num_merges):
-        if not pair_counts:
-            break
-        best_count = max(pair_counts.values())
-        best_pair = max(x for x, y in pair_counts.items() if y == best_count)
-        total_tokens -= best_count
- 
-        affected = list(pair_to_pretokens[best_pair])
-        for pretoken in affected:
-            old, freq = word_freqs[pretoken]
- 
-            for pair in zip(old, old[1:]):
-                pair_counts[pair] -= freq
-                if pair_counts[pair] <= 0:
-                    del pair_counts[pair]
-                pair_to_pretokens[pair].discard(pretoken)
- 
-            new_symbol = merge_word(old, best_pair)
-            word_freqs[pretoken][0] = new_symbol
- 
-            for pair in zip(new_symbol, new_symbol[1:]):
-                pair_counts[pair] += freq
-
-                pair_to_pretokens[pair].add(pretoken)
- 
-        merges.append(best_pair)
-        new_token = best_pair[0] + best_pair[1]
-        vocab[next_id] = new_token
-        next_id += 1
- 
-    compression_ratio = total_bytes / total_tokens
-    return vocab, merges, compression_ratio
-
-
-def train_bpe_old(input_path, vocab_size, special_tokens):
-    pretoken_counts = count_pretokens(input_path, special_tokens=tuple(special_tokens))
-    word_freqs = {str_to_byte(pretoken): count for pretoken, count in pretoken_counts.items()}
- 
-    vocab = {i: bytes([i]) for i in range(256)}
-    for i, token in enumerate(special_tokens):
-        vocab[256 + i] = token.encode("utf-8")
-    merges = []
-    next_iter = 256 + len(special_tokens)
- 
-    num_merges = vocab_size - len(vocab)
-    if num_merges < 0:
-        raise ValueError(f"vocab_size={vocab_size} is smaller than the {len(vocab)} "
-                         f"special tokens + characters")
- 
-    for step in range(num_merges):
-        pair_counts = count_pairs(word_freqs)
-        if not pair_counts:
-            break
- 
-        best_count = max(pair_counts.values())
-        best_pair = max(pair for pair, count in pair_counts.items() if count == best_count)
- 
-        word_freqs = {merge_word(word, best_pair): freq for word, freq in word_freqs.items()}
- 
-        merges.append(best_pair)
-        new_vocab_bytes = best_pair[0] + best_pair[1]
-        vocab[next_iter] = new_vocab_bytes
-        next_iter += 1
- 
-    return vocab, merges
-
-def save_vocab(vocab, path):
-    serializable = {str(i): tok.decode("latin-1") for i, tok in vocab.items()}
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(serializable, f)
- 
- 
-def load_vocab(path):
-    with open(path, "r", encoding="utf-8") as f:
-        raw = json.load(f)
-    return {int(id_str): tok.encode("latin-1") for id_str, tok in raw.items()}
- 
- 
-def save_merges(merges, path):
-    serializable = [[left.decode("latin-1"), right.decode("latin-1")] for left, right in merges]
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(serializable, f)
- 
- 
-def load_merges(path):
-    with open(path, "r", encoding="utf-8") as f:
-        raw = json.load(f)
-    return [(left.encode("latin-1"), right.encode("latin-1")) for left, right in raw]
- 
- 
-class ByteTokenizer:
-    def __init__(self, vocab, merges, special_tokens=None):
-        self.vocab  = vocab
-        self.merges = merges
-        self.token_to_id = {token: i for i, token in vocab.items()}
-        self.merge_ranks = {pair: rank for rank, pair in enumerate(merges)}
-
-        self._cache = {}
-        self.special_token = "<|endoftext|>"
-        _bytes = self.special_token.encode("utf-8")
-        self.special_token_id = self.token_to_id[_bytes]
-
-    @classmethod
+def build_optimizer(model, lr=3e-4, weight_decay=0.1, betas=(0.9, 0.95), eps=1e-8):
+    decay_params = []
+    no_decay_params = []
     
-    @classmethod
-    def from_files(cls, vocab_path, merges_path, special_tokens=None):
-        vocab = load_vocab(vocab_path)
-        merges = load_merges(merges_path)
-        return cls(vocab, merges, special_tokens)
- 
-    def encode(self, text):
-        """
-        Encode a string into a list of integer token IDs.
-        params:
-            text: raw input string
-        """
-        ids = []
-        split_pattern = "(" + re.escape(self.special_token) + ")"
-        for chunk in re.split(split_pattern, text):
-            if not chunk:
-                continue
-            if chunk == self.special_token:
-                ids.append(self.special_token_id)
-            else:
-                for pretoken in pretokenize(chunk):
-                    ids.extend(self._encode_pretoken(pretoken))
-        return ids
- 
-    def encode_iterable(self, iterable) :
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim >= 2:
+            decay_params.append(param)
+        else:
+            no_decay_params.append(param)
+    
+    optimizer_groups = [
+        {"params": decay_params, "weight_decay": weight_decay},
+        {"params": no_decay_params, "weight_decay": 0.0},
+    ]
+    
+    optimizer = torch.optim.AdamW(
+        optimizer_groups,
+        lr=lr,
+        betas=betas,
+        eps=eps,
+    )
+    
+    n_decay = sum(p.numel() for p in decay_params)
+    n_no_decay = sum(p.numel() for p in no_decay_params)
+    print(f"Decayed parameters:     {len(decay_params):3d} tensors, {n_decay:,} elements")
+    print(f"Non-decayed parameters: {len(no_decay_params):3d} tensors, {n_no_decay:,} elements")
+    
+    return optimizer
 
+def build_scheduler(optimizer, warmup_steps: int, max_steps: int, min_lr_ratio: float = 0.1):
+    base_lr = optimizer.param_groups[0]['lr']
+    
+    warmup_scheduler = torch.optim.lr_scheduler.LinearLR(
+        optimizer, start_factor=1e-8, end_factor=1.0, total_iters=warmup_steps
+    )
+    cosine_scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=max_steps - warmup_steps, eta_min=base_lr * min_lr_ratio
+    )
+    
+    scheduler = torch.optim.lr_scheduler.SequentialLR(
+        optimizer,
+        schedulers=[warmup_scheduler, cosine_scheduler],
+        milestones=[warmup_steps]
+    )
+    return scheduler
 
-        """Memory-efficient streaming encode."""
-        for line in iterable:
-            yield from self.encode(line)
- 
-    def decode(self, ids: list[int]):
-        """Decode a list of integer token IDs back into a string."""
-        text_bytes = b"".join(self.vocab[i] for i in ids)
-        return text_bytes.decode("utf-8", errors="replace")
- 
-    def _apply_merges(self, symbols):
-        """
-        Greedily apply learned merges to one pre-token, earliest-learned merge first.
-        params:
-            symbols: list of single-byte bytes objects
-        returns:
-            list of token bytes
-        """
-        symbols = list(symbols)
-        while len(symbols) > 1:
-            best_rank, best_index = None, None
-            for i, pair in enumerate(zip(symbols, symbols[1:])):
-                rank = self.merge_ranks.get(pair)
-                if rank is not None and (best_rank is None or rank < best_rank):
-                    best_rank, best_index = rank, i
-            if best_index is None:
-                break
-            symbols[best_index:best_index + 2] = [symbols[best_index] + symbols[best_index + 1]]
-        return symbols
- 
-    def _encode_pretoken(self, pretoken):
-        if pretoken not in self._cache:
-            safe = [bytes([c]) for c in pretoken.encode("utf-8")]
-            tokens = self._apply_merges(safe)
-            self._cache[pretoken] = [self.token_to_id[t] for t in tokens]
-        return self._cache[pretoken]
+def save_checkpoint(path: Path, model, optimizer, scheduler, step: int, cfg,
+                    train_prefetcher, keep_last_n: int = 3):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "step": step,
+        "config": asdict(cfg),
+        "torch_rng_state": torch.get_rng_state(),
+        "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+        "numpy_rng_state": np.random.get_state(),
+        "python_rng_state": random.getstate(),
+        "data_rng_state": train_prefetcher.state_dict(),
+    }, path)
+    
+    ckpt_dir = path.parent
+    ckpts = sorted(ckpt_dir.glob("step_*.pt"), key=lambda p: int(p.stem.split("_")[1]))
+    for stale in ckpts[:-keep_last_n]:
+        stale.unlink(missing_ok=True)
+
+def load_checkpoint(path: Path, model, optimizer, scheduler, train_prefetcher):
+    path = Path(path)
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    
+    model.load_state_dict(ckpt["model"])
+    optimizer.load_state_dict(ckpt["optimizer"])
+    scheduler.load_state_dict(ckpt["scheduler"])
+    
+    torch.set_rng_state(ckpt["torch_rng_state"])
+    if ckpt["cuda_rng_state"] is not None and torch.cuda.is_available():
+        torch.cuda.set_rng_state_all(ckpt["cuda_rng_state"])
+    np.random.set_state(ckpt["numpy_rng_state"])
+    random.setstate(ckpt["python_rng_state"])
+    
+    train_prefetcher.load_state_dict(ckpt["data_rng_state"])
+    
+    return ckpt["step"]
+
+@torch.no_grad()
+def evaluate(model, val_prefetcher, n_batches, autocast_ctx):
+    model.eval()
+    total_loss = 0.0
+    for _ in range(n_batches):
+        x, y = val_prefetcher.next()
+        with autocast_ctx:
+            logits = model(x)
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1))
+        total_loss += loss.item()
+    model.train()
+    return total_loss / n_batches
+
+def train(model_config: TransformerConfig, training_config: TrainingConfig):
+    set_seed(training_config.seed)
+    device = "cuda" if (training_config.device == "cuda" and torch.cuda.is_available()) else "cpu"
+    
+    # Model
+    model = TransformerLM(model_config).to(device)
+    
+    # Optimizer + scheduler
+    optimizer = build_optimizer(model, lr=training_config.lr, 
+                                weight_decay=training_config.weight_decay,
+                                betas=(training_config.beta1, training_config.beta2), 
+                                eps=training_config.eps)
+    scheduler = build_scheduler(optimizer, training_config.warmup_steps, 
+                               training_config.max_steps, training_config.min_lr_ratio)
+    
+    # Data
+    train_dataset = MemmapDataset(training_config.train_data_path, model_config.context_length)
+    val_dataset = MemmapDataset(training_config.val_data_path, model_config.context_length)
+    
+    train_prefetcher = Prefetcher(train_dataset, training_config.batch_size, device, seed=training_config.seed)
+    val_prefetcher = Prefetcher(val_dataset, training_config.batch_size, device, seed=12345)
+    
+    # Logging + mixed precision
+    logger = JSONLLogger(training_config.log_path)
+    autocast_ctx = get_autocast_context(device, use_bf16=training_config.use_bf16)
+    
+    # Resume if requested
+    start_step = 0
+    if training_config.resume is not None:
+        start_step = load_checkpoint(training_config.resume, model, optimizer, scheduler, train_prefetcher)
+        print(f"Resumed from {training_config.resume} at step {start_step}")
+    
+    tokens_processed = start_step * training_config.batch_size * model_config.context_length
+    ckpt_dir = Path(training_config.checkpoint_dir)
+    loss_history = []
+    divergence_window = 20
+    divegence_multiplier =1
+    
+    def check_divegence(loss_val, grad_norm_val, history):
+        if not (math.isfinite(loss_val) and math.isfinite(grad_norm_val)):
+            return True
+              
+        if len(history) >= divergence_window:
+              avg = sum(history[-divergence_window:]) / divergence_window
+              if avg > 0 and (loss_val > divegence_multiplier * avg):
+                return True
+        return False
+              
+    
+    # Main loop
+    model.train()
+    for step in range(start_step, training_config.max_steps):
+        x, y = train_prefetcher.next()
+        
+        with autocast_ctx:
+            logits = model(x)
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), y.view(-1))
+        
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=training_config.grad_clip)
+
+        if check_divegence(loss.item(), grad_norm.item(), loss_history):
+            print(f"step {step:6d} Diverged: loss={loss.item()}, loss_history")
+            logger.log(step=step, tokens_processed=tokens_processed, event="diverged", loss=loss.item(), grad_norm=grad_norm.item())
+            break
+        optimizer.step()
+        scheduler.step()
+        
+        tokens_processed += training_config.batch_size * model_config.context_length
+        
+        # Evaluation + logging
+        if step % training_config.eval_interval == 0 or step == 1:
+            val_loss = evaluate(model, val_prefetcher, training_config.eval_batches, autocast_ctx)
+            lr_now = scheduler.get_last_lr()[0]
+            
+            logger.log(
+                step=step,
+                tokens_processed=tokens_processed,
+                lr=lr_now,
+                train_loss=loss.item(),
+                val_loss=val_loss,
+                grad_norm=grad_norm.item(),
+            )
+            print(f"step {step:6d}  train_loss={loss.item():.4f}  val_loss={val_loss:.4f}  "
+                  f"grad_norm={grad_norm.item():.4f}  lr={lr_now:.2e}")
+        
+        # Checkpointing
+        if step % training_config.checkpoint_interval == 0 and step > 0:
+            save_checkpoint(ckpt_dir / f"step_{step}.pt", model, optimizer, scheduler,
+                           step, training_config, train_prefetcher)
+    else:
+        save_checkpoint(ckpt_dir / f"step_{training_config.max_steps}.pt", model, optimizer, scheduler,
+                   training_config.max_steps, training_config, train_prefetcher)
+        print("Training complete.")

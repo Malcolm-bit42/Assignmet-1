@@ -2,10 +2,10 @@ import sys
 from config import TransformerConfig, TrainingConfig
 from train import train
  
-learning_rates = [1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2]
+learning_rates = [1.3, 1.6, 0.9, 3e-1]
  
+
 for lr in learning_rates:
- 
     model_config = TransformerConfig(
         vocab_size=4000,
         context_length=256,
@@ -35,13 +35,13 @@ for lr in learning_rates:
         eval_interval=100,
         eval_batches=100,
         checkpoint_interval=200,
-        #tokens using tokenizer 1, vocab size = 4000
-        train_data_path="/kaggle/input/datasets/zwivhuyaravhulahani/amathuba/train_tokens.npy",
-        val_data_path="/kaggle/input/datasets/zwivhuyaravhulahani/amathuba/valid_tokens.npy",
-        checkpoint_dir=f"/kaggle/working/lr_{lr}",
-        log_path=f"/kaggle/working/lr_{lr}.json",
+        train_data_path="/teamspace/lightning_storage/Mytokens/train_tokens.npy",
+        val_data_path="/teamspace/lightning_storage/Mytokens/valid_tokens.npy",
+        checkpoint_dir=f"lr_{lr}",
+        log_path=f"lr_{lr}.json",
         resume=None,
         )
  
     print(f"Running lr={lr}")
     train(model_config, training_config)
+ 
