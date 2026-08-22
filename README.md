@@ -13,6 +13,7 @@ and hyperparameter ablations (RMSNorm, RoPE vs. NoPE, SwiGLU vs. ReLU, learning 
 | `model.py` | Model architecture: `RMSNorm`, `SwiGLU`, `ReLUFFN`, `RotaryPositionalEmbedding`, `CausalSelfAttention`, `TransformerBlock`, `TransformerLM`, and `KVCache` for generation. |
 | `config.py` | `TransformerConfig` and `TrainingConfig` dataclasses — all model/training hyperparameters and architecture switches. |
 | `train.py` | Training loop: optimizer/scheduler setup, mixed-precision (bf16 autocast) context, evaluation, checkpointing/resume, divergence detection, and JSONL logging. |
+| `evaluate.py` | Held-out evaluation: `evaluate_perplexity` computes perplexity and bits-per-byte (BPC) over a full test-set token file. |
 | `utils.py` | `set_seed`, `parameter_breakdown` (embedding / lm_head / non-embedding parameter counts), `JSONLLogger`. |
 
 ## Setup
@@ -116,3 +117,53 @@ breakdown = parameter_breakdown(model)
 
 Useful for verifying parameter-matched comparisons (e.g. SwiGLU vs. ReLU FFN at equal total
 parameter count via `d_ff` / `relu_d_ff`).
+
+## Perplexity / BPC evaluation
+
+`evaluate.py` computes perplexity and bits-per-byte (BPC) on a held-out test set:
+
+```python
+from evaluate import evaluate_perplexity
+from train import get_autocast_context
+from tokenizer import load_vocab
+
+vocab = load_vocab("vocab.json")
+autocast_ctx = get_autocast_context(device, use_bf16=True)
+
+results = evaluate_perplexity(
+    model,
+    token_path="test_tokens.npy",
+    context_length=model_config.context_length,
+    device=device,
+    autocast_ctx=autocast_ctx,
+    batch_size=32,
+    vocab=vocab,   # omit to get perplexity only, without BPC
+)
+
+print(results["perplexity"])   # exp of mean cross-entropy in nats/token
+print(results["bpc"])          # bits/byte, needs `vocab` for token->byte lengths
+```
+
+**Procedure**, applied identically to every model compared:
+- The test token file is split into whole, non-overlapping windows of `context_length` tokens;
+  any leftover tokens that don't fill a final full window are discarded.
+- Within each window, tokens `[0 : context_length-1]` are the context and tokens
+  `[1 : context_length]` are the scored targets (standard shifted-target setup). No context
+  carries across window boundaries, so tokens near the start of a window are scored with less
+  than their true preceding context — an accepted approximation, identical across all models.
+- The `<|endoftext|>` delimiter is included in the loss (both as context and as a target), since
+  the tokenizer treats it as an ordinary vocabulary entry.
+- Perplexity is `exp(mean cross-entropy in nats/token)`. BPC additionally weights by the exact
+  byte length of each scored token (via the supplied `vocab`), which is the fairer metric when
+  comparing across tokenizers/vocab sizes, since token count per byte differs between them.
+
+`evaluate.py` is covered by `test_evaluate.py`, which checks it against known-answer cases
+(a uniform-logit model gives exact `perplexity == vocab_size`; leftover tokens are discarded,
+not padded; the result is invariant to `batch_size`; BPC matches a hand-computed value on a
+tiny fixed vocabulary). Run with `python3 test_evaluate.py`.
+
+## Testing
+
+- `python3 test_tokenizer.py` — round-trip correctness on sampled validation documents, special
+  -token handling, uint16 vocab-size safety, and BPE-merge training determinism.
+- `python3 test_evaluate.py` — known-answer checks for `evaluate_perplexity` (see above).
